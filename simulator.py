@@ -10,21 +10,35 @@ the same index has completely exited.
 
 Everything is kept in memory and guarded by a re-entrant lock.  The module is
 deliberately independent of Flask so the state machine can be tested directly.
+
+Incremental updates
+-------------------
+Every observable mutation bumps ``rev`` and appends a small journal entry that
+lists only the pods whose rendered view changed.  ``delta(since)`` replays those
+entries to build an incremental payload for a page that last synchronised at
+``since``.  Building such a payload never walks the historical pod list: pods
+that are merely old exit records are not touched.  A client that has fallen
+behind the journal (or that asks for a different scene after a reset) receives
+``full=True`` and must replace its local scene.
 """
 
 from __future__ import annotations
 
 import hashlib
 import threading
+import uuid
+from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Iterator
 
 MAX_SLOTS = 2
 MAX_TOTAL = 100
 DEFAULT_TOTAL = 6
 MAX_EVENTS = 300
 MAX_ARTIFACT_NAME = 80
+MAX_JOURNAL = 4096
 
 LIVE_STATES = frozenset({"running", "terminating"})
 
@@ -86,6 +100,17 @@ class Pod:
     exited_at: str | None = None
     delivery_name: str | None = None
     delivery_at: str | None = None
+    seq: int = 0
+
+
+@dataclass(frozen=True)
+class _RevEntry:
+    """One committed revision: which pods changed and the event boundary."""
+
+    rev: int
+    event_seq_before: int
+    event_seq_after: int
+    pods: frozenset[str]
 
 
 def _now() -> str:
@@ -122,33 +147,135 @@ class Simulator:
         self.artifacts: list[dict[str, Any]] = []
         self.revoked: list[dict[str, Any]] = []
 
+        # Revision / scene bookkeeping for incremental refreshes.  ``run_id``
+        # identifies this process: after a server restart a page holding an old
+        # revision must be given a full scene, even if rev numbers collide.
+        self.rev = 0
+        self.scene_id = 1
+        self.run_id = uuid.uuid4().hex
+        self._scene_start_rev = 0
+        self._journal: deque[_RevEntry] = deque()
+        self._journal_by_rev: dict[int, _RevEntry] = {}
+        self._pending_pods: set[str] | None = None
+        self._tx_scene = False
+
+        # Pod indexes keep every operation independent of the historical pod
+        # list (old exited pods must not make routine actions slower).
+        self._pods_by_id: dict[str, Pod] = {}
+        self._pods_by_index: dict[int, list[Pod]] = {}
+        self._live_by_index: dict[int, Pod] = {}
+        self._live_count = 0
+        self._pod_state_counts = {"running": 0, "terminating": 0, "exited": 0}
+        self._pod_seq = 0
+
         with self.lock:
-            self._rebuild(total)
-            self._log(
-                "info",
-                f"演练开始：切片 0-{total - 1} 共 {total} 片，"
-                f"同时最多占用 {MAX_SLOTS} 个名额。",
-            )
-            self._dispatch()
+            with self._tx():
+                self._tx_scene = True
+                self._rebuild(total)
+                self._log(
+                    "info",
+                    f"演练开始：切片 0-{total - 1} 共 {total} 片，"
+                    f"同时最多占用 {MAX_SLOTS} 个名额。",
+                )
+                self._dispatch()
+
+    # ------------------------------------------------------------- revisions
+
+    @contextmanager
+    def _tx(self) -> Iterator[None]:
+        """Collect the pods touched by one operation into one journal entry."""
+        if self._pending_pods is not None:  # nested transaction
+            yield
+            return
+        self._pending_pods = set()
+        self._tx_scene = False
+        events_before = self._seq
+        try:
+            yield
+        finally:
+            pending = self._pending_pods
+            self._pending_pods = None
+            scene_changed = self._tx_scene
+            self._tx_scene = False
+            if pending or scene_changed or self._seq != events_before:
+                self.rev += 1
+                if scene_changed:
+                    self._journal.clear()
+                    self._journal_by_rev.clear()
+                    self._scene_start_rev = self.rev
+                entry = _RevEntry(
+                    rev=self.rev,
+                    event_seq_before=events_before,
+                    event_seq_after=self._seq,
+                    pods=frozenset(pending),
+                )
+                self._journal.append(entry)
+                self._journal_by_rev[self.rev] = entry
+                while len(self._journal) > MAX_JOURNAL:
+                    old = self._journal.popleft()
+                    if self._journal_by_rev.get(old.rev) is old:
+                        del self._journal_by_rev[old.rev]
+
+    def _mark_pod(self, pod: Pod) -> None:
+        if self._pending_pods is not None:
+            self._pending_pods.add(pod.id)
+
+    def _add_pod(self, pod: Pod) -> Pod:
+        self._pod_seq += 1
+        pod.seq = self._pod_seq
+        self.pods.append(pod)
+        self._pods_by_id[pod.id] = pod
+        self._pods_by_index.setdefault(pod.index, []).append(pod)
+        self._pod_state_counts[pod.state] = (
+            self._pod_state_counts.get(pod.state, 0) + 1
+        )
+        if pod.state in LIVE_STATES:
+            self._live_by_index[pod.index] = pod
+            self._live_count += 1
+        self._mark_pod(pod)
+        return pod
+
+    def _set_pod_state(self, pod: Pod, new_state: str) -> None:
+        old_state = pod.state
+        if old_state == new_state:
+            return
+        self._pod_state_counts[old_state] = (
+            self._pod_state_counts.get(old_state, 0) - 1
+        )
+        self._pod_state_counts[new_state] = (
+            self._pod_state_counts.get(new_state, 0) + 1
+        )
+        if old_state in LIVE_STATES:
+            if self._live_by_index.get(pod.index) is pod:
+                del self._live_by_index[pod.index]
+            self._live_count -= 1
+        if new_state in LIVE_STATES:
+            self._live_by_index[pod.index] = pod
+            self._live_count += 1
+        pod.state = new_state
+        self._mark_pod(pod)
 
     # ------------------------------------------------------------------ reset
 
     def reset(self, total: int | None = None) -> ActionResult:
         with self.lock:
-            total = DEFAULT_TOTAL if total is None else self._valid_total(total)
-            self._rebuild(total)
-            self.events.clear()
-            self._seq = 0
-            self._log(
-                "info",
-                f"演练重置：切片 0-{total - 1} 共 {total} 片，"
-                f"同时最多占用 {MAX_SLOTS} 个名额。",
-            )
-            dispatched = self._dispatch()
-            message = f"演练已重置，切片总数 {total}。"
-            if dispatched:
-                message += f" 已派发 {', '.join(pod.id for pod in dispatched)}。"
-            return ActionResult(True, message, "success")
+            with self._tx():
+                total = DEFAULT_TOTAL if total is None else self._valid_total(total)
+                self._tx_scene = True
+                self.scene_id += 1
+                self._rebuild(total)
+                self.events.clear()
+                self._seq = 0
+                self._log(
+                    "info",
+                    f"演练重置：切片 0-{total - 1} 共 {total} 片，"
+                    f"同时最多占用 {MAX_SLOTS} 个名额。",
+                )
+                dispatched = self._dispatch()
+                message = f"演练已重置，切片总数 {total}。"
+                if dispatched:
+                    message += f" 已派发 {', '.join(pod.id for pod in dispatched)}。"
+                return ActionResult(True, message, "success")
 
     def _rebuild(self, total: int) -> None:
         self.total = total
@@ -156,49 +283,60 @@ class Simulator:
         self.pods = []
         self.artifacts = []
         self.revoked = []
+        self._pods_by_id = {}
+        self._pods_by_index = {}
+        self._live_by_index = {}
+        self._live_count = 0
+        self._pod_state_counts = {"running": 0, "terminating": 0, "exited": 0}
+        self._pod_seq = 0
 
     # ------------------------------------------------------------------ total
 
     def set_total(self, total: int) -> ActionResult:
         total = self._valid_total(total)
         with self.lock:
-            old = self.total
-            if total == old:
-                return ActionResult(True, f"切片总数已经是 {total}，没有变化。", "info")
+            with self._tx():
+                old = self.total
+                if total == old:
+                    return ActionResult(
+                        True, f"切片总数已经是 {total}，没有变化。", "info"
+                    )
 
-            if total < old:
-                affected, withdrawn, terminating = self._shrink(old, total)
-                self.total = total
-                message = f"范围缩减：切片总数 {old} → {total}。"
-                details: list[str] = []
-                if affected:
-                    details.append(f"切片 {', '.join(_compress(affected))} 越界")
-                if withdrawn:
-                    details.append(f"撤下 {withdrawn} 份越界成果")
-                if terminating:
-                    details.append(f"{terminating} 个越界 Pod 开始退出（仍占名额）")
-                if details:
-                    message += " " + "；".join(details) + "。"
-                message += " 范围内的任务与成果保持不变。"
-            else:
-                restored, fresh, blocked = self._expand(old, total)
-                self.total = total
-                message = f"范围扩回：切片总数 {old} → {total}。"
-                details = []
-                if restored:
-                    details.append(f"{restored} 片重新排队（轮次 +1）")
-                if fresh:
-                    details.append(f"{fresh} 片首次纳入")
-                if blocked:
-                    details.append(f"{blocked} 片需等待同号旧 Pod 退出")
-                if details:
-                    message += " " + "；".join(details) + "。"
-                message += " 已按空余名额继续派发。"
+                if total < old:
+                    affected, withdrawn, terminating = self._shrink(old, total)
+                    self.total = total
+                    message = f"范围缩减：切片总数 {old} → {total}。"
+                    details: list[str] = []
+                    if affected:
+                        details.append(f"切片 {', '.join(_compress(affected))} 越界")
+                    if withdrawn:
+                        details.append(f"撤下 {withdrawn} 份越界成果")
+                    if terminating:
+                        details.append(
+                            f"{terminating} 个越界 Pod 开始退出（仍占名额）"
+                        )
+                    if details:
+                        message += " " + "；".join(details) + "。"
+                    message += " 范围内的任务与成果保持不变。"
+                else:
+                    restored, fresh, blocked = self._expand(old, total)
+                    self.total = total
+                    message = f"范围扩回：切片总数 {old} → {total}。"
+                    details = []
+                    if restored:
+                        details.append(f"{restored} 片重新排队（轮次 +1）")
+                    if fresh:
+                        details.append(f"{fresh} 片首次纳入")
+                    if blocked:
+                        details.append(f"{blocked} 片需等待同号旧 Pod 退出")
+                    if details:
+                        message += " " + "；".join(details) + "。"
+                    message += " 已按空余名额继续派发。"
 
-            dispatched = self._dispatch()
-            if dispatched:
-                message += f" 新派发 {', '.join(pod.id for pod in dispatched)}。"
-            return ActionResult(True, message, "success")
+                dispatched = self._dispatch()
+                if dispatched:
+                    message += f" 新派发 {', '.join(pod.id for pod in dispatched)}。"
+                return ActionResult(True, message, "success")
 
     def _shrink(self, old: int, new: int) -> tuple[list[int], int, int]:
         affected: list[int] = []
@@ -210,6 +348,12 @@ class Simulator:
                 continue
             tile.in_scope = False
             affected.append(index)
+
+            # Only pods of the affected index can change their rendered flags
+            # (tile_in_scope / stale); the rest of the history is not touched.
+            index_pods = self._pods_by_index.get(index, ())
+            for pod in index_pods:
+                self._mark_pod(pod)
 
             if tile.completed and tile.artifact is not None:
                 record = tile.artifact
@@ -226,9 +370,9 @@ class Simulator:
                     f"撤下切片 {index} 的成果 {record['name']}（越界）。",
                 )
 
-            for pod in self.pods:
-                if pod.index == index and pod.state == "running":
-                    pod.state = "terminating"
+            for pod in index_pods:
+                if pod.state == "running":
+                    self._set_pod_state(pod, "terminating")
                     pod.exit_requested_at = _now()
                     terminating += 1
                     self._log(
@@ -259,7 +403,11 @@ class Simulator:
                 tile.completed = False
                 tile.artifact = None
                 restored += 1
-                if any(p.index == index and p.state in LIVE_STATES for p in self.pods):
+                # Every historical pod of this index changes its stale /
+                # tile_in_scope flags, including pods that already exited.
+                for pod in self._pods_by_index.get(index, ()):
+                    self._mark_pod(pod)
+                if index in self._live_by_index:
                     blocked += 1
                     self._log(
                         "warning",
@@ -282,100 +430,111 @@ class Simulator:
 
     def deliver(self, pod_id: str, name: str | None = None) -> ActionResult:
         with self.lock:
-            pod = self._get_pod(pod_id)
-            tile = self.tiles[pod.index]
+            with self._tx():
+                pod = self._get_pod(pod_id)
+                tile = self.tiles[pod.index]
 
-            if pod.state == "exited":
-                return self._reject(f"Pod {pod.id} 已退出，不能再交件。")
-            if pod.epoch != tile.epoch:
-                return self._reject(
-                    f"旧 Pod {pod.id} 属于第 {pod.epoch} 轮，"
-                    f"切片 {tile.index} 当前是第 {tile.epoch} 轮，成果不入清单。"
+                if pod.state == "exited":
+                    return self._reject(f"Pod {pod.id} 已退出，不能再交件。")
+                if pod.epoch != tile.epoch:
+                    return self._reject(
+                        f"旧 Pod {pod.id} 属于第 {pod.epoch} 轮，"
+                        f"切片 {tile.index} 当前是第 {tile.epoch} 轮，成果不入清单。"
+                    )
+                if not tile.in_scope:
+                    return self._reject(f"切片 {tile.index} 已越界，成果不入清单。")
+                if pod.state == "terminating":
+                    return self._reject(f"Pod {pod.id} 正在退出，成果不入清单。")
+                if tile.completed:
+                    return self._reject(
+                        f"切片 {tile.index} 已有有效成果，重复交件不入清单。"
+                    )
+
+                now = _now()
+                artifact_name = self._artifact_name(name, tile, pod)
+                digest = hashlib.sha256(
+                    f"{pod.id}|{tile.index}|{tile.epoch}|{artifact_name}|{now}".encode()
+                ).hexdigest()[:12]
+                record = {
+                    "index": tile.index,
+                    "pod_id": pod.id,
+                    "epoch": tile.epoch,
+                    "attempt": pod.attempt,
+                    "name": artifact_name,
+                    "digest": digest,
+                    "delivered_at": now,
+                }
+                tile.completed = True
+                tile.artifact = record
+                self.artifacts.append(record)
+                pod.delivery_name = artifact_name
+                pod.delivery_at = now
+                self._mark_pod(pod)
+                self._log(
+                    "success",
+                    f"切片 {tile.index} 收下成果 {artifact_name}（{pod.id}）。",
                 )
-            if not tile.in_scope:
-                return self._reject(f"切片 {tile.index} 已越界，成果不入清单。")
-            if pod.state == "terminating":
-                return self._reject(f"Pod {pod.id} 正在退出，成果不入清单。")
-            if tile.completed:
-                return self._reject(f"切片 {tile.index} 已有有效成果，重复交件不入清单。")
-
-            now = _now()
-            artifact_name = self._artifact_name(name, tile, pod)
-            digest = hashlib.sha256(
-                f"{pod.id}|{tile.index}|{tile.epoch}|{artifact_name}|{now}".encode()
-            ).hexdigest()[:12]
-            record = {
-                "index": tile.index,
-                "pod_id": pod.id,
-                "epoch": tile.epoch,
-                "attempt": pod.attempt,
-                "name": artifact_name,
-                "digest": digest,
-                "delivered_at": now,
-            }
-            tile.completed = True
-            tile.artifact = record
-            self.artifacts.append(record)
-            pod.delivery_name = artifact_name
-            pod.delivery_at = now
-            self._log(
-                "success",
-                f"切片 {tile.index} 收下成果 {artifact_name}（{pod.id}）。",
-            )
-            return ActionResult(
-                True,
-                f"切片 {tile.index} 已收下成果 {artifact_name}；Pod 仍占名额，退出后释放。",
-            )
+                return ActionResult(
+                    True,
+                    f"切片 {tile.index} 已收下成果 {artifact_name}；"
+                    "Pod 仍占名额，退出后释放。",
+                )
 
     def request_exit(self, pod_id: str) -> ActionResult:
         with self.lock:
-            pod = self._get_pod(pod_id)
-            if pod.state == "exited":
-                return ActionResult(False, f"Pod {pod.id} 已经退出。", "warning")
-            if pod.state == "terminating":
-                return ActionResult(
-                    False, f"Pod {pod.id} 已经在退出中，仍占用名额。", "warning"
+            with self._tx():
+                pod = self._get_pod(pod_id)
+                if pod.state == "exited":
+                    return ActionResult(
+                        False, f"Pod {pod.id} 已经退出。", "warning"
+                    )
+                if pod.state == "terminating":
+                    return ActionResult(
+                        False, f"Pod {pod.id} 已经在退出中，仍占用名额。", "warning"
+                    )
+                self._set_pod_state(pod, "terminating")
+                pod.exit_requested_at = _now()
+                self._log(
+                    "info",
+                    f"Pod {pod.id} 开始退出：名额仍被占用，完成退出后才释放。",
                 )
-            pod.state = "terminating"
-            pod.exit_requested_at = _now()
-            self._log(
-                "info",
-                f"Pod {pod.id} 开始退出：名额仍被占用，完成退出后才释放。",
-            )
-            return ActionResult(
-                True, f"Pod {pod.id} 开始退出；退出完成前仍占用 1 个名额。"
-            )
+                return ActionResult(
+                    True, f"Pod {pod.id} 开始退出；退出完成前仍占用 1 个名额。"
+                )
 
     def finish_exit(self, pod_id: str) -> ActionResult:
         with self.lock:
-            pod = self._get_pod(pod_id)
-            if pod.state == "exited":
-                return ActionResult(False, f"Pod {pod.id} 已经退出。", "warning")
-            if pod.state == "running":
-                return ActionResult(
-                    False, f"Pod {pod.id} 还在运行，请先请求退出。", "warning"
-                )
-            pod.state = "exited"
-            pod.exited_at = _now()
-            tile = self.tiles[pod.index]
-            if not tile.completed and tile.in_scope:
-                self._log(
-                    "info",
-                    f"Pod {pod.id} 已退出，切片 {tile.index} 尚未交件，重新排队。",
-                )
-            elif not tile.completed:
-                self._log(
-                    "info",
-                    f"Pod {pod.id} 已退出；切片 {tile.index} 仍在范围外，不参与派发。",
-                )
-            else:
-                self._log("info", f"Pod {pod.id} 已退出，名额释放。")
+            with self._tx():
+                pod = self._get_pod(pod_id)
+                if pod.state == "exited":
+                    return ActionResult(
+                        False, f"Pod {pod.id} 已经退出。", "warning"
+                    )
+                if pod.state == "running":
+                    return ActionResult(
+                        False, f"Pod {pod.id} 还在运行，请先请求退出。", "warning"
+                    )
+                self._set_pod_state(pod, "exited")
+                pod.exited_at = _now()
+                tile = self.tiles[pod.index]
+                if not tile.completed and tile.in_scope:
+                    self._log(
+                        "info",
+                        f"Pod {pod.id} 已退出，切片 {tile.index} 尚未交件，重新排队。",
+                    )
+                elif not tile.completed:
+                    self._log(
+                        "info",
+                        f"Pod {pod.id} 已退出；切片 {tile.index} 仍在范围外，不参与派发。",
+                    )
+                else:
+                    self._log("info", f"Pod {pod.id} 已退出，名额释放。")
 
-            dispatched = self._dispatch()
-            message = f"Pod {pod.id} 已退出，释放 1 个名额。"
-            if dispatched:
-                message += f" 已补派 {', '.join(item.id for item in dispatched)}。"
-            return ActionResult(True, message)
+                dispatched = self._dispatch()
+                message = f"Pod {pod.id} 已退出，释放 1 个名额。"
+                if dispatched:
+                    message += f" 已补派 {', '.join(item.id for item in dispatched)}。"
+                return ActionResult(True, message)
 
     # --------------------------------------------------------------- internals
 
@@ -385,11 +544,11 @@ class Simulator:
         A slot is held by every pod in a live state, including pods that are
         still terminating.  At most one live pod may exist per tile index, so a
         replacement for an index is only created after the old pod has exited.
+        This only consults the constant-size live index, never the pod history.
         """
         created: list[Pod] = []
-        live_pods = [pod for pod in self.pods if pod.state in LIVE_STATES]
-        live_indices = {pod.index for pod in live_pods}
-        occupied = len(live_pods)
+        live_indices = self._live_by_index
+        occupied = self._live_count
         for tile in self.tiles[: self.total]:
             if occupied >= MAX_SLOTS:
                 break
@@ -407,8 +566,7 @@ class Simulator:
                 state="running",
                 created_at=_now(),
             )
-            self.pods.append(pod)
-            live_indices.add(tile.index)
+            self._add_pod(pod)
             occupied += 1
             created.append(pod)
             self._log(
@@ -419,10 +577,10 @@ class Simulator:
         return created
 
     def _get_pod(self, pod_id: str) -> Pod:
-        for pod in self.pods:
-            if pod.id == pod_id:
-                return pod
-        raise NotFoundError(f"找不到 Pod {pod_id}。")
+        pod = self._pods_by_id.get(pod_id)
+        if pod is None:
+            raise NotFoundError(f"找不到 Pod {pod_id}。")
+        return pod
 
     def _artifact_name(self, raw: str | None, tile: Tile, pod: Pod) -> str:
         default = f"tile-{tile.index:04d}-e{tile.epoch}-a{pod.attempt}.png"
@@ -455,53 +613,131 @@ class Simulator:
 
     # ---------------------------------------------------------------- snapshot
 
+    def _scope(self) -> dict[str, int] | None:
+        return {"from": 0, "to": self.total - 1} if self.total else None
+
+    def _tile_sections(
+        self,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        live_by_index = dict(self._live_by_index)
+        tiles = [
+            self._tile_view(tile, live_by_index)
+            for tile in self.tiles[: self.total]
+        ]
+        out_of_scope = [
+            self._tile_view(tile, live_by_index)
+            for tile in self.tiles[self.total :]
+            if tile.index in live_by_index or tile.attempts > 0
+        ]
+        return tiles, out_of_scope
+
+    def _stats(self) -> dict[str, int]:
+        in_scope_tiles = self.tiles[: self.total]
+        completed = sum(1 for tile in in_scope_tiles if tile.completed)
+        pending = sum(
+            1
+            for tile in in_scope_tiles
+            if not tile.completed and tile.index not in self._live_by_index
+        )
+        occupied = self._live_count
+        return {
+            "occupied": occupied,
+            "free": MAX_SLOTS - occupied,
+            "completed": completed,
+            "pending": pending,
+            "running_pods": self._pod_state_counts.get("running", 0),
+            "terminating_pods": self._pod_state_counts.get("terminating", 0),
+            "accepted": len(self.artifacts),
+            "revoked": len(self.revoked),
+            "created_tiles": len(self.tiles),
+        }
+
+    def _common_sections(self) -> dict[str, Any]:
+        tiles, out_of_scope = self._tile_sections()
+        return {
+            "rev": self.rev,
+            "run_id": self.run_id,
+            "scene_id": self.scene_id,
+            "total": self.total,
+            "max_slots": MAX_SLOTS,
+            "max_total": MAX_TOTAL,
+            "scope": self._scope(),
+            "tiles": tiles,
+            "out_of_scope_tiles": out_of_scope,
+            "artifacts": [dict(item) for item in self.artifacts],
+            "revoked": [dict(item) for item in reversed(self.revoked)],
+            "stats": self._stats(),
+            "event_seq": self._seq,
+        }
+
     def snapshot(self) -> dict[str, Any]:
+        """Full snapshot.  Only this explicit full read may walk all pod rows."""
         with self.lock:
-            live = [pod for pod in self.pods if pod.state in LIVE_STATES]
-            live_by_index = {pod.index: pod for pod in live}
-            tiles = [
-                self._tile_view(tile, live_by_index)
-                for tile in self.tiles[: self.total]
+            payload = self._common_sections()
+            payload["pods"] = [self._pod_view(pod) for pod in reversed(self.pods)]
+            payload["events"] = [dict(item) for item in reversed(self.events)]
+            return payload
+
+    def delta(self, since: int | None, run_id: str | None = None) -> dict[str, Any]:
+        """Incremental payload for a page last synchronised at revision ``since``.
+
+        ``since`` may be ``None`` (or a revision the journal can no longer
+        explain) in which case the payload is a full scene.  ``run_id`` is the
+        process/scene marker the page saw last; if it does not match this
+        process the payload is a full scene (restart with colliding revisions).
+        For a valid revision only ``self._pod_view`` is called for pods that
+        actually changed in the requested revision range; unchanged historical
+        exit records are never read.
+        """
+        with self.lock:
+            full = since is None or isinstance(since, bool) or not isinstance(since, int)
+            if not full and run_id is not None and run_id != self.run_id:
+                full = True
+            if not full:
+                if since < 0 or since > self.rev or since < self._scene_start_rev:
+                    full = True
+            if full:
+                payload = self.snapshot()
+                payload["full"] = True
+                return payload
+
+            if since == self.rev:
+                changed: set[str] = set()
+                boundary = self._seq
+                events: list[dict[str, Any]] = []
+            else:
+                entry = self._journal_by_rev.get(since)
+                if entry is not None:
+                    boundary = entry.event_seq_after
+                else:
+                    oldest = self._journal[0] if self._journal else None
+                    if oldest is not None and since == oldest.rev - 1:
+                        boundary = oldest.event_seq_before
+                    else:  # journal no longer covers this revision
+                        payload = self.snapshot()
+                        payload["full"] = True
+                        return payload
+                changed = set()
+                for item in self._journal:
+                    if item.rev > since:
+                        changed.update(item.pods)
+                events = [
+                    dict(event) for event in self.events if event["seq"] > boundary
+                ]
+                events.reverse()
+
+            changed_pods = [
+                self._pods_by_id[pod_id]
+                for pod_id in changed
+                if pod_id in self._pods_by_id
             ]
-            out_of_scope = [
-                self._tile_view(tile, live_by_index)
-                for tile in self.tiles[self.total :]
-                if tile.index in live_by_index or tile.attempts > 0
-            ]
-            pods = [self._pod_view(pod) for pod in reversed(self.pods)]
-            in_scope_tiles = self.tiles[: self.total]
-            completed = sum(1 for tile in in_scope_tiles if tile.completed)
-            pending = sum(
-                1
-                for tile in in_scope_tiles
-                if not tile.completed and tile.index not in live_by_index
-            )
-            running = sum(1 for pod in self.pods if pod.state == "running")
-            terminating = sum(1 for pod in self.pods if pod.state == "terminating")
-            occupied = len(live)
-            return {
-                "total": self.total,
-                "max_slots": MAX_SLOTS,
-                "max_total": MAX_TOTAL,
-                "scope": {"from": 0, "to": self.total - 1} if self.total else None,
-                "tiles": tiles,
-                "out_of_scope_tiles": out_of_scope,
-                "pods": pods,
-                "artifacts": [dict(item) for item in self.artifacts],
-                "revoked": [dict(item) for item in reversed(self.revoked)],
-                "events": [dict(item) for item in reversed(self.events)],
-                "stats": {
-                    "occupied": occupied,
-                    "free": MAX_SLOTS - occupied,
-                    "completed": completed,
-                    "pending": pending,
-                    "running_pods": running,
-                    "terminating_pods": terminating,
-                    "accepted": len(self.artifacts),
-                    "revoked": len(self.revoked),
-                    "created_tiles": len(self.tiles),
-                },
-            }
+            changed_pods.sort(key=lambda pod: pod.seq, reverse=True)
+
+            payload = self._common_sections()
+            payload["full"] = False
+            payload["pods"] = [self._pod_view(pod) for pod in changed_pods]
+            payload["events"] = events
+            return payload
 
     def _tile_view(
         self, tile: Tile, live_by_index: dict[int, Pod]
@@ -535,6 +771,7 @@ class Simulator:
         tile = self.tiles[pod.index] if pod.index < len(self.tiles) else None
         return {
             "id": pod.id,
+            "seq": pod.seq,
             "index": pod.index,
             "epoch": pod.epoch,
             "attempt": pod.attempt,
